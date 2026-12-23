@@ -1,0 +1,10 @@
+# ESP32-S3 N16R8 (16 MB flash).
+# "x68k" holds a FAT16 volume (behind an MBR) with the user's games. The
+# firmware makes an empty one when it is asked to be a USB drive. (The name is
+# only a name: the table is the one of esp32-x68k, same author, so that a board
+# can change between the two by writing the program alone.)
+# Name,    Type, SubType, Offset,   Size,     Flags
+nvs,       data, nvs,     0x9000,   0x6000,
+phy_init,  data, phy,     0xf000,   0x1000,
+factory,   app,  factory, 0x10000,  0x300000,
+x68k,      data, fat,     0x310000, 0xCF0000,

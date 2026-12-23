@@ -1,0 +1,4 @@
+#pragma once
+#ifndef CONFIG_PYXEL_TAB5_LANDSCAPE
+#define CONFIG_PYXEL_TAB5_LANDSCAPE 1
+#endif

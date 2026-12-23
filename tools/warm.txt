@@ -1,0 +1,10 @@
+^<pyxel::cube::scene::Scene>::(resolve_|swept_rounded_obb|narrow_phase_with|integrate|for_each_collider_entry|linear_motion|contains_contact|ray_vs_mesh_collider|swept_capsule_vs_capsule|contact_patch|mesh_contact_patch|detect)
+^<pyxel::cube::scene::ContactBody>
+^pyxel::cube::scene::(clip_|narrow_phase_mesh_vs_dynamic|reduce_|contact)
+^pyxel::cube::collision::(closest_|consider_|rounded_obb_vs|point_dist2|box_triangle_axis|collider_aabb|triangle_has)
+^<pyxel::cube::collision::(ObbPairDistance|Aabb)>
+^core::array::try_from_fn::.*pyxel::cube::vec3
+^pyxel_c_phys_(step|body|read|contact|begin)$
+^<symphonia_codec_vorbis::(VorbisDecoder>::decode_inner|floor::Floor1 as .*(synthesis|read_channel))
+^symphonia_core::(dsp::fft::no_simd::fft32|audio::util::copy_to_slice_interleaved)
+^<pyxel::pcm_decoder::(adpcm::Samples|Resampler)>::push

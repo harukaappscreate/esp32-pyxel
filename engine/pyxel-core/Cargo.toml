@@ -1,0 +1,60 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+name = "pyxel-core"
+publish = false
+version.workspace = true
+
+[lib]
+name = "pyxel"
+
+[[bench]]
+harness = false
+name = "cube"
+
+[dependencies]
+blip_buf = "0.2"
+chrono = { features = ["wasmbind"], version = "0.4" }
+directories = "6.0"
+fontdue = "0.9"
+gif = "0.14"
+glow = "0.18"
+gltf = { features = ["import"], version = "1" }
+hound = "3.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
+indexmap = "2.7"
+libc = "0.2"
+noise = "0.9"
+paste = "1.0"
+rand = "0.10"
+rand_xoshiro = "0.8"
+serde = { features = ["derive"], version = "1.0" }
+serde-xml-rs = "0.8"
+# all-codecs enables every format the Sound.pcm() loader can accept
+# (the board: those of the documentation)
+symphonia = { default-features = false, features = ["ogg", "vorbis", "wav", "pcm"], version = "0.6" }
+toml = "1.0"
+# Pyxel resource archives need only the deflate codec.
+zip = { default-features = false, features = ["deflate"], version = "9.1" }
+
+[dev-dependencies]
+serde_json = "1.0"
+sha2 = "0.11"
+
+[build-dependencies]
+bindgen = "0.73"
+cc = "1"
+cmake = "0.1"
+flate2 = "1.0"
+sha2 = "0.11"
+tar = "0.4"
+
+[features]
+sdl2_dynamic = []
+sdl2_static = []
+platform_esp = []
+# 16 bits instead of 32 for each depth (cube/depth.rs)
+small_depth = []
+# Tiles of 2 bytes instead of 4, sounds from files as ADPCM
+small_memory = []

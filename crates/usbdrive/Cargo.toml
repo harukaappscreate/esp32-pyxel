@@ -1,0 +1,11 @@
+[package]
+name = "usbdrive"
+description = "USB mass storage device on a flash partition (no_std + alloc, no hardware access)"
+version = "0.3.1"
+edition = "2021"
+license = "MIT"
+authors = ["haruka_apps"]
+
+[dependencies]
+embassy-usb-driver = "0.2.2"
+flashfs = { path = "../flashfs" }

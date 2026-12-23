@@ -1,0 +1,1030 @@
+diff --git a/extmod/modjson.c b/extmod/modjson.c
+index 11aedd1..59fd2da 100644
+--- a/extmod/modjson.c
++++ b/extmod/modjson.c
+@@ -25,6 +25,7 @@
+  */
+ 
+ #include <stdio.h>
++#include <string.h>
+ 
+ #include "py/objlist.h"
+ #include "py/objstringio.h"
+@@ -127,6 +128,7 @@ typedef struct _json_stream_t {
+     mp_uint_t (*read)(mp_obj_t obj, void *buf, mp_uint_t size, int *errcode);
+     int errcode;
+     byte cur;
++    mp_obj_stringio_t *text; // the stream, if it is a text in memory
+ } json_stream_t;
+ 
+ #define S_EOF (0) // null is not allowed in json stream so is ok as EOF marker
+@@ -147,7 +149,10 @@ static byte json_stream_next(json_stream_t *s) {
+ 
+ static mp_obj_t mod_json_load(mp_obj_t stream_obj) {
+     const mp_stream_p_t *stream_p = mp_get_stream_raise(stream_obj, MP_STREAM_OP_READ);
+-    json_stream_t s = {stream_obj, stream_p->read, 0, 0};
++    json_stream_t s = {stream_obj, stream_p->read, 0, 0, NULL};
++    if (mp_obj_get_type(stream_obj) == &mp_type_stringio) {
++        s.text = MP_OBJ_TO_PTR(stream_obj);
++    }
+     vstr_t vstr;
+     vstr_init(&vstr, 8);
+     mp_obj_list_t stack; // we use a list as a simple stack for nested JSON
+@@ -200,6 +205,19 @@ static mp_obj_t mod_json_load(mp_obj_t stream_obj) {
+                 }
+                 break;
+             case '"':
++                if (s.text && !S_END(s) && S_CUR(s) != '"' && S_CUR(s) != '\\') {
++                    // (Pyxel for the ESP32-S3) A string without escapes can
++                    // be taken from the text at once: it may be very long.
++                    const char *from = s.text->vstr->buf + s.text->pos - 1;
++                    size_t n = s.text->vstr->len - (s.text->pos - 1);
++                    const char *to = memchr(from, '"', n);
++                    if (to && !memchr(from, '\\', to - from)) {
++                        s.text->pos += to - from;
++                        S_NEXT(s);
++                        next = mp_obj_new_str(from, to - from);
++                        break;
++                    }
++                }
+                 vstr_reset(&vstr);
+                 for (; !S_END(s) && S_CUR(s) != '"';) {
+                     byte c = S_CUR(s);
+diff --git a/lib/re1.5/recursiveloop.c b/lib/re1.5/recursiveloop.c
+index 17ecea3..709daec 100644
+--- a/lib/re1.5/recursiveloop.c
++++ b/lib/re1.5/recursiveloop.c
+@@ -4,6 +4,65 @@
+ 
+ #include "re1.5.h"
+ 
++// (Pyxel for the ESP32-S3) Repeating a single character, as in [^"]*, without
++// a level of recursion per character.
++
++// The length of an instruction that takes one character, else 0.
++static int
++consumer_len(const char *pc)
++{
++	switch(*pc) {
++	case Char:
++	case NamedClass:
++		return 2;
++	case Any:
++		return 1;
++	case Class:
++	case ClassNot:
++		return 2 + ((const unsigned char*)pc)[1] * 2;
++	}
++	return 0;
++}
++
++static int
++consumes(const char *pc, const char *sp)
++{
++	switch(*pc) {
++	case Char:
++		return *sp == pc[1];
++	case Any:
++		return 1;
++	case NamedClass:
++		return _re1_5_namedclassmatch(pc + 1, sp);
++	default:
++		return _re1_5_classmatch(pc + 1, sp);
++	}
++}
++
++static int recursiveloop(char *pc, const char *sp, Subject *input, const char **subp, int nsubp);
++
++// As many of `body` as possible, then `rest`.
++static int
++greedy(const char *body, char *rest, const char *sp, Subject *input, const char **subp, int nsubp)
++{
++	const char *start = sp;
++	while(sp < input->end && consumes(body, sp))
++		sp++;
++	// What has to come next, if that is one certain character
++	const char *next = rest;
++	while(*next == Save)
++		next += 2;
++	for(;;) {
++		if(*next != Char || (sp < input->end && *sp == next[1])) {
++			if(recursiveloop(rest, sp, input, subp, nsubp))
++				return 1;
++		}
++		if(sp == start)
++			return 0;
++		sp--;
++	}
++}
++
+ static int
+ recursiveloop(char *pc, const char *sp, Subject *input, const char **subp, int nsubp)
+ {
+@@ -47,12 +106,25 @@ recursiveloop(char *pc, const char *sp, Subject *input, const char **subp, int n
+ 			continue;
+ 		case Split:
+ 			off = (signed char)*pc++;
++			{
++				// x*: Split rest; x; Jmp Split
++				int n = consumer_len(pc);
++				if(n && pc[n] == Jmp && pc + n + 2 + (signed char)pc[n + 1] == pc - 2)
++					return greedy(pc, pc + off, sp, input, subp, nsubp);
++			}
+ 			if(recursiveloop(pc, sp, input, subp, nsubp))
+ 				return 1;
+ 			pc = pc + off;
+ 			continue;
+ 		case RSplit:
+ 			off = (signed char)*pc++;
++			if(off < 0) {
++				// x+: x; RSplit x
++				char *x = pc + off;
++				int n = consumer_len(x);
++				if(n && x + n == pc - 2)
++					return greedy(x, pc, sp, input, subp, nsubp);
++			}
+ 			if(recursiveloop(pc + off, sp, input, subp, nsubp))
+ 				return 1;
+ 			continue;
+diff --git a/py/compile.c b/py/compile.c
+index 90704ea..e1fff2e 100644
+--- a/py/compile.c
++++ b/py/compile.c
+@@ -388,9 +388,51 @@ static void compile_delete_id(compiler_t *comp, qstr qst) {
+     }
+ }
+ 
++// *x in a list, tuple or set, **x in a dict: the values are added to what is
++// on top of the stack.
++static bool is_star(mp_parse_node_t pn) {
++    return MP_PARSE_NODE_IS_STRUCT_KIND(pn, PN_star_expr) || MP_PARSE_NODE_IS_STRUCT_KIND(pn, PN_dict_dbl_star);
++}
++static void add_star(compiler_t *comp, mp_parse_node_t pn, qstr method) {
++    EMIT(dup_top);
++    EMIT_ARG(load_method, method, false);
++    compile_node(comp, ((mp_parse_node_struct_t *)pn)->nodes[0]);
++    EMIT_ARG(call_method, 1, 0, 0);
++    EMIT(pop_top);
++}
++static bool any_star(const mp_parse_node_t *nodes, size_t n) {
++    for (size_t i = 0; i < n; i++) {
++        if (MP_PARSE_NODE_IS_STRUCT_KIND(nodes[i], PN_star_expr)) {
++            return true;
++        }
++    }
++    return false;
++}
++static void list_with_stars(compiler_t *comp, const mp_parse_node_t *nodes, size_t n) {
++    size_t i = 0;
++    for (; !is_star(nodes[i]); i++) {
++        compile_node(comp, nodes[i]);
++    }
++    EMIT_ARG(build, i, MP_EMIT_BUILD_LIST);
++    for (; i < n; i++) {
++        if (is_star(nodes[i])) {
++            add_star(comp, nodes[i], MP_QSTR_extend);
++        } else {
++            compile_node(comp, nodes[i]);
++            EMIT_ARG(store_comp, SCOPE_LIST_COMP, 1);
++        }
++    }
++}
++
+ static void compile_generic_tuple(compiler_t *comp, mp_parse_node_struct_t *pns) {
+     // a simple tuple expression
+     size_t num_nodes = MP_PARSE_NODE_STRUCT_NUM_NODES(pns);
++    if (any_star(pns->nodes, num_nodes)) {
++        EMIT_LOAD_GLOBAL(MP_QSTR_tuple);
++        list_with_stars(comp, pns->nodes, num_nodes);
++        EMIT_ARG(call_function, 1, 0, 0);
++        return;
++    }
+     for (size_t i = 0; i < num_nodes; i++) {
+         compile_node(comp, pns->nodes[i]);
+     }
+@@ -2558,9 +2600,16 @@ static void compile_atom_bracket(compiler_t *comp, mp_parse_node_struct_t *pns)
+             compile_comprehension(comp, pns2, SCOPE_LIST_COMP);
+         } else {
+             // list with N items
++            size_t n = MP_PARSE_NODE_STRUCT_NUM_NODES(pns2);
++            if (any_star(pns2->nodes, n)) {
++                list_with_stars(comp, pns2->nodes, n);
++                return;
++            }
+             compile_generic_all_nodes(comp, pns2);
+             EMIT_ARG(build, MP_PARSE_NODE_STRUCT_NUM_NODES(pns2), MP_EMIT_BUILD_LIST);
+         }
++    } else if (is_star(pns->nodes[0])) {
++        list_with_stars(comp, &pns->nodes[0], 1);
+     } else {
+         // list with 1 item
+         compile_node(comp, pns->nodes[0]);
+@@ -2584,6 +2633,11 @@ static void compile_atom_brace_helper(compiler_t *comp, mp_parse_node_struct_t *
+             }
+             compile_node(comp, pn);
+             EMIT(store_map);
++        } else if (MP_PARSE_NODE_STRUCT_KIND(pns) == PN_dict_dbl_star) {
++            if (create_map) {
++                EMIT_ARG(build, 0, MP_EMIT_BUILD_MAP);
++            }
++            add_star(comp, pn, MP_QSTR_update);
+         } else if (MP_PARSE_NODE_STRUCT_KIND(pns) == PN_dictorsetmaker) {
+             assert(MP_PARSE_NODE_IS_STRUCT(pns->nodes[1])); // should succeed
+             mp_parse_node_struct_t *pns1 = (mp_parse_node_struct_t *)pns->nodes[1];
+@@ -2594,6 +2648,40 @@ static void compile_atom_brace_helper(compiler_t *comp, mp_parse_node_struct_t *
+                 mp_parse_node_t *nodes;
+                 size_t n = mp_parse_node_extract_list(&pns1->nodes[0], PN_dictorsetmaker_list2, &nodes);
+ 
++                // *x or **x anywhere: one after the other
++                bool star = is_star(pns->nodes[0]);
++                for (size_t i = 0; i < n; i++) {
++                    star |= is_star(nodes[i]);
++                }
++                if (star) {
++                    int dict = -1; // not known yet
++                    for (size_t i = 0; i < 1 + n; i++) {
++                        mp_parse_node_t it = i ? nodes[i - 1] : pns->nodes[0];
++                        bool pair = MP_PARSE_NODE_IS_STRUCT_KIND(it, PN_dictorsetmaker_item);
++                        bool d = pair || MP_PARSE_NODE_IS_STRUCT_KIND(it, PN_dict_dbl_star);
++                        if (i == 0) {
++                            dict = d;
++                            if (!d || create_map) {
++                                EMIT_ARG(build, 0, d ? MP_EMIT_BUILD_MAP : MP_EMIT_BUILD_SET);
++                            }
++                        } else if (dict != d) {
++                            compile_syntax_error(comp, (mp_parse_node_t)pns, MP_ERROR_TEXT("invalid syntax"));
++                            return;
++                        }
++                        if (is_star(it)) {
++                            add_star(comp, it, MP_QSTR_update);
++                        } else {
++                            compile_node(comp, it);
++                            if (pair) {
++                                EMIT(store_map);
++                            } else {
++                                EMIT_ARG(store_comp, SCOPE_SET_COMP, 1);
++                            }
++                        }
++                    }
++                    return;
++                }
++
+                 // first element sets whether it's a dict or set
+                 bool is_dict;
+                 if (!MICROPY_PY_BUILTINS_SET || MP_PARSE_NODE_IS_STRUCT_KIND(pns->nodes[0], PN_dictorsetmaker_item)) {
+@@ -2662,6 +2750,11 @@ static void compile_atom_brace_helper(compiler_t *comp, mp_parse_node_struct_t *
+         // set with one element
+     set_with_one_element:
+         #if MICROPY_PY_BUILTINS_SET
++        if (is_star(pn)) {
++            EMIT_ARG(build, 0, MP_EMIT_BUILD_SET);
++            add_star(comp, pn, MP_QSTR_update);
++            return;
++        }
+         compile_node(comp, pn);
+         EMIT_ARG(build, 1, MP_EMIT_BUILD_SET);
+         #else
+diff --git a/py/gc.c b/py/gc.c
+index 0e8fab6..ea094a0 100644
+--- a/py/gc.c
++++ b/py/gc.c
+@@ -229,6 +229,7 @@ static void gc_setup_area(mp_state_mem_area_t *area, void *start, void *end) {
+         );
+ 
+     area->gc_last_free_atb_index = 0;
++    memset(area->gc_first_atb, 0, sizeof(area->gc_first_atb));
+     area->gc_last_used_block = 0;
+ 
+     #if MICROPY_GC_SPLIT_HEAP
+@@ -324,6 +325,9 @@ void gc_add(void *start, void *end) {
+ }
+ 
+ #if MICROPY_GC_SPLIT_HEAP_AUTO
++// (Pyxel for the ESP32-S3) From this size, an allocation gets its own area.
++#define GC_OWN_AREA (128 * 1024)
++
+ // Return the size of a heap area that gc_add() will set up with at least
+ // 'blocks' blocks in its pool.
+ static size_t gc_area_size_for_blocks(size_t blocks) {
+@@ -339,7 +343,8 @@ static size_t gc_area_size_for_blocks(size_t blocks) {
+ 
+ // Try to automatically add a heap area large enough to fulfill 'failed_alloc'.
+ // The caller must hold the GC mutex.
+-static bool gc_try_add_heap(size_t failed_alloc) {
++// With 'own' the area is for this allocation only.
++static bool gc_try_add_heap(size_t failed_alloc, bool own) {
+     // 'needed' is the size of a heap large enough to hold failed_alloc, with
+     // the additional metadata overheads as calculated in gc_setup_area().
+     size_t needed = gc_area_size_for_blocks((failed_alloc + BYTES_PER_BLOCK - 1) / BYTES_PER_BLOCK);
+@@ -412,9 +417,18 @@ static bool gc_try_add_heap(size_t failed_alloc) {
+ 
+     DEBUG_printf("total_heap " UINT_FMT " bytes\n", total_heap);
+ 
+-    size_t to_alloc = MIN(avail, MAX(total_heap, needed));
++    // (Pyxel for the ESP32-S3: doubling would leave too little for the engine.)
++    if (total_heap > 512 * 1024) {
++        total_heap = 512 * 1024;
++    }
++    size_t to_alloc = own ? needed : MIN(avail, MAX(total_heap, needed));
+ 
+     mp_state_mem_area_t *new_heap = MP_PLAT_ALLOC_HEAP(to_alloc);
++    // (Pyxel for the ESP32-S3) There may be enough memory, but in several pieces.
++    while (new_heap == NULL && to_alloc > needed) {
++        to_alloc = MAX(needed, to_alloc / 2) & (~(BYTES_PER_BLOCK - 1));
++        new_heap = MP_PLAT_ALLOC_HEAP(to_alloc);
++    }
+ 
+     DEBUG_printf("MP_PLAT_ALLOC_HEAP " UINT_FMT " = %p\n",
+         to_alloc, new_heap);
+@@ -431,6 +445,19 @@ static bool gc_try_add_heap(size_t failed_alloc) {
+ 
+     return true;
+ }
++
++// (Pyxel for the ESP32-S3) Right after a collection: if less than `room` bytes
++// are free, add an area of `more`, so that the next collection is not soon.
++static size_t gc_used_blocks;
++void gc_give_room(size_t room, size_t more) {
++    size_t blocks = 0;
++    for (mp_state_mem_area_t *area = &MP_STATE_MEM(area); area != NULL; area = NEXT_AREA(area)) {
++        blocks += area->gc_alloc_table_byte_len * BLOCKS_PER_ATB;
++    }
++    if ((blocks - gc_used_blocks) * BYTES_PER_BLOCK < room) {
++        gc_try_add_heap(more, true);
++    }
++}
+ #endif
+ 
+ #endif
+@@ -537,6 +564,29 @@ static void gc_collect_start_common(void) {
+     MP_STATE_MEM(gc_stack_overflow) = 0;
+ }
+ 
++#if MICROPY_GC_SPLIT_HEAP
++// As gc_collect_root(), but an address anywhere inside an object counts, too:
++// for a stack with frames that work on a part of something.
++void gc_collect_root_inside(void **ptrs, size_t len) {
++    for (size_t i = 0; i < len; i++) {
++        byte *ptr = gc_get_ptr(ptrs, i);
++        if (ptr < MP_STATE_MEM(area_pool_min) || ptr > MP_STATE_MEM(area_pool_max)) {
++            continue;
++        }
++        mp_state_mem_area_t *area = gc_get_ptr_area(ptr);
++        if (!area) {
++            continue;
++        }
++        size_t block = (ptr - area->gc_pool_start) / BYTES_PER_BLOCK;
++        while (block > 0 && ATB_GET_KIND(area, block) == AT_TAIL) {
++            block--;
++        }
++        void *head = (void *)PTR_FROM_BLOCK(area, block);
++        gc_collect_root(&head, 1);
++    }
++}
++#endif
++
+ void gc_collect_root(void **ptrs, size_t len) {
+     #if !MICROPY_GC_SPLIT_HEAP
+     mp_state_mem_area_t *area = &MP_STATE_MEM(area);
+@@ -665,6 +715,7 @@ void gc_collect_end(void) {
+     #endif
+     for (mp_state_mem_area_t *area = &MP_STATE_MEM(area); area != NULL; area = NEXT_AREA(area)) {
+         area->gc_last_free_atb_index = 0;
++        memset(area->gc_first_atb, 0, sizeof(area->gc_first_atb));
+     }
+     MP_STATE_THREAD(gc_lock_depth) &= ~GC_COLLECT_FLAG;
+     GC_EXIT();
+@@ -760,21 +811,51 @@ static void gc_sweep_run_finalisers(void) {
+ }
+ 
+ // Free unmarked heads and their tails
++// (Pyxel for the ESP32-S3) What was left after the last collection
++static size_t gc_used_blocks;
++
+ static void gc_sweep_free_blocks(void) {
+     #if MICROPY_PY_GC_COLLECT_RETVAL
+     MP_STATE_MEM(gc_collected) = 0;
+     #endif
+     int free_tail = 0;
++    gc_used_blocks = 0;
+     #if MICROPY_GC_SPLIT_HEAP_AUTO
+     mp_state_mem_area_t *prev_area = NULL;
+     #endif
+ 
+     for (mp_state_mem_area_t *area = &MP_STATE_MEM(area); area != NULL; area = NEXT_AREA(area)) {
+         size_t last_used_block = 0;
++        bool used = false;
+         assert(area->gc_last_used_block < area->gc_alloc_table_byte_len * BLOCKS_PER_ATB);
+ 
+         for (size_t block = 0; block <= area->gc_last_used_block; block++) {
+             MICROPY_GC_HOOK_LOOP(block);
++            #if !CLEAR_ON_SWEEP
++            // (Pyxel for the ESP32-S3) Four blocks at once, where possible
++            if ((block & (BLOCKS_PER_ATB - 1)) == 0) {
++                byte *atb = &area->gc_alloc_table_start[block / BLOCKS_PER_ATB];
++                byte *end = &area->gc_alloc_table_start[area->gc_last_used_block / BLOCKS_PER_ATB];
++                byte *first = atb;
++                for (; atb < end; atb++) {
++                    byte a = *atb;
++                    if (a == 0) {
++                        continue;
++                    }
++                    if (a != (AT_TAIL | AT_TAIL << 2 | AT_TAIL << 4 | AT_TAIL << 6)) {
++                        break;
++                    }
++                    if (free_tail) {
++                        *atb = 0;
++                    } else {
++                        last_used_block = (atb - area->gc_alloc_table_start) * BLOCKS_PER_ATB + BLOCKS_PER_ATB - 1;
++                        used = true;
++                        gc_used_blocks += BLOCKS_PER_ATB;
++                    }
++                }
++                block += (atb - first) * BLOCKS_PER_ATB;
++            }
++            #endif
+             switch (ATB_GET_KIND(area, block)) {
+                 case AT_HEAD:
+                     free_tail = 1;
+@@ -793,6 +874,8 @@ static void gc_sweep_free_blocks(void) {
+                         #endif
+                     } else {
+                         last_used_block = block;
++                        used = true;
++                        gc_used_blocks++;
+                     }
+                     break;
+ 
+@@ -800,15 +883,18 @@ static void gc_sweep_free_blocks(void) {
+                     ATB_MARK_TO_HEAD(area, block);
+                     free_tail = 0;
+                     last_used_block = block;
++                    used = true;
++                    gc_used_blocks++;
+                     break;
+             }
+         }
+ 
+         area->gc_last_used_block = last_used_block;
++        (void)used;
+ 
+         #if MICROPY_GC_SPLIT_HEAP_AUTO
+         // Free any empty area, aside from the first one
+-        if (last_used_block == 0 && prev_area != NULL) {
++        if (!used && prev_area != NULL) {
+             DEBUG_printf("gc_sweep_free_blocks free empty area %p\n", area);
+             NEXT_AREA(prev_area) = NEXT_AREA(area);
+             MP_PLAT_FREE_HEAP(area);
+@@ -976,6 +1062,17 @@ void gc_buf_contains_ptrs(const void *ptr) {
+     #endif
+ }
+ 
++// Block `block` is free now: runs of free blocks may begin up to n - 1 blocks
++// before it.
++static void gc_runs_freed(mp_state_mem_area_t *area, size_t block) {
++    for (size_t k = 0; k < MICROPY_GC_RUN_KINDS; k++) {
++        size_t first = block > k ? (block - k - 1) / BLOCKS_PER_ATB : 0;
++        if (first < area->gc_first_atb[k]) {
++            area->gc_first_atb[k] = first;
++        }
++    }
++}
++
+ void *gc_alloc(size_t n_bytes, unsigned int alloc_flags) {
+     bool has_finaliser = alloc_flags & GC_ALLOC_FLAG_HAS_FINALISER;
+     // an object with a finaliser starts with a type pointer, so is never pointer-free
+@@ -1003,6 +1100,9 @@ void *gc_alloc(size_t n_bytes, unsigned int alloc_flags) {
+     int collected = !MP_STATE_MEM(gc_auto_collect_enabled);
+     #if MICROPY_GC_SPLIT_HEAP_AUTO
+     bool added = false;
++    // Something large gets an area of its own. With small things around it, the
++    // area could not be given back when it is not used any more.
++    mp_state_mem_area_t *own = NULL;
+     #endif
+ 
+     #if MICROPY_GC_ALLOC_THRESHOLD
+@@ -1014,10 +1114,23 @@ void *gc_alloc(size_t n_bytes, unsigned int alloc_flags) {
+     }
+     #endif
+ 
++    #if MICROPY_GC_SPLIT_HEAP_AUTO
++    if (n_bytes >= GC_OWN_AREA && gc_try_add_heap(n_bytes, true)) {
++        for (own = &MP_STATE_MEM(area); NEXT_AREA(own); own = NEXT_AREA(own)) {
++        }
++    }
++    #endif
++
+     for (;;) {
+ 
+         #if MICROPY_GC_SPLIT_HEAP
+         area = MP_STATE_MEM(gc_last_free_area);
++        #if MICROPY_GC_SPLIT_HEAP_AUTO
++        if (own) {
++            area = own;
++            own = NULL;
++        }
++        #endif
+         #else
+         area = &MP_STATE_MEM(area);
+         #endif
+@@ -1025,7 +1138,11 @@ void *gc_alloc(size_t n_bytes, unsigned int alloc_flags) {
+         // look for a run of n_blocks available blocks
+         for (; area != NULL; area = NEXT_AREA(area), i = 0) {
+             n_free = 0;
+-            for (i = area->gc_last_free_atb_index; i < area->gc_alloc_table_byte_len; i++) {
++            i = area->gc_last_free_atb_index;
++            for (size_t k = 0; k < MICROPY_GC_RUN_KINDS && k + 2 <= n_blocks; k++) {
++                i = MAX(i, area->gc_first_atb[k]);
++            }
++            for (; i < area->gc_alloc_table_byte_len; i++) {
+                 MICROPY_GC_HOOK_LOOP(i);
+                 byte a = area->gc_alloc_table_start[i];
+                 // *FORMAT-OFF*
+@@ -1049,7 +1166,7 @@ void *gc_alloc(size_t n_bytes, unsigned int alloc_flags) {
+ 
+         // nothing found!
+         #if MICROPY_GC_SPLIT_HEAP_AUTO
+-        if (collected && !added && gc_try_add_heap(n_bytes)) {
++        if (collected && !added && gc_try_add_heap(n_bytes, false)) {
+             added = true;
+             continue;
+         }
+@@ -1080,6 +1197,8 @@ found:
+         MP_STATE_MEM(gc_last_free_area) = area;
+         #endif
+         area->gc_last_free_atb_index = (i + 1) / BLOCKS_PER_ATB;
++    } else if (n_free < MICROPY_GC_RUN_KINDS + 2) {
++        area->gc_first_atb[n_free - 2] = (i + 1) / BLOCKS_PER_ATB;
+     }
+ 
+     area->gc_last_used_block = MAX(area->gc_last_used_block, end_block);
+@@ -1208,6 +1327,10 @@ void gc_free(void *ptr) {
+     if (block / BLOCKS_PER_ATB < area->gc_last_free_atb_index) {
+         area->gc_last_free_atb_index = block / BLOCKS_PER_ATB;
+     }
++    gc_runs_freed(area, block);
++    #if MICROPY_GC_SPLIT_HEAP_AUTO
++    size_t first_block = block;
++    #endif
+ 
+     // free head and all of its tail blocks
+     do {
+@@ -1215,6 +1338,20 @@ void gc_free(void *ptr) {
+         block += 1;
+     } while (ATB_GET_KIND(area, block) == AT_TAIL);
+ 
++    #if MICROPY_GC_SPLIT_HEAP_AUTO
++    // Something large that was alone in its area: give the area back.
++    if (first_block == 0 && block * BYTES_PER_BLOCK >= GC_OWN_AREA && area->gc_last_used_block < block
++        && area != &MP_STATE_MEM(area) && !(MP_STATE_THREAD(gc_lock_depth) & GC_COLLECT_FLAG)) {
++        mp_state_mem_area_t *prev = &MP_STATE_MEM(area);
++        while (NEXT_AREA(prev) != area) {
++            prev = NEXT_AREA(prev);
++        }
++        NEXT_AREA(prev) = NEXT_AREA(area);
++        MP_STATE_MEM(gc_last_free_area) = &MP_STATE_MEM(area);
++        MP_PLAT_FREE_HEAP(area);
++    }
++    #endif
++
+     GC_EXIT();
+ 
+     #if EXTENSIVE_HEAP_PROFILING
+@@ -1368,6 +1505,7 @@ void *gc_realloc(void *ptr_in, size_t n_bytes, bool allow_move) {
+         if ((block + new_blocks) / BLOCKS_PER_ATB < area->gc_last_free_atb_index) {
+             area->gc_last_free_atb_index = (block + new_blocks) / BLOCKS_PER_ATB;
+         }
++        gc_runs_freed(area, block + new_blocks);
+ 
+         GC_EXIT();
+ 
+diff --git a/py/gc.h b/py/gc.h
+index 62c4ad3..4856e49 100644
+--- a/py/gc.h
++++ b/py/gc.h
+@@ -53,7 +53,9 @@ bool gc_is_locked(void);
+ void gc_collect(void);
+ void gc_collect_start(void);
+ void gc_collect_root(void **ptrs, size_t len);
++void gc_collect_root_inside(void **ptrs, size_t len);
+ void gc_collect_end(void);
++void gc_give_room(size_t room, size_t more);
+ 
+ // Use this function to sweep the whole heap and run all finalisers
+ void gc_sweep_all(void);
+diff --git a/py/grammar.h b/py/grammar.h
+index 4d908ed..50c3e5b 100644
+--- a/py/grammar.h
++++ b/py/grammar.h
+@@ -322,7 +322,9 @@ DEF_RULE_NC(exprlist, list_with_end, rule(exprlist_2), tok(DEL_COMMA))
+ DEF_RULE_NC(exprlist_2, or(2), rule(star_expr), rule(expr))
+ DEF_RULE(testlist, c(generic_tuple), list_with_end, rule(test), tok(DEL_COMMA))
+ // TODO dictorsetmaker lets through more than is allowed
+-DEF_RULE_NC(dictorsetmaker, and_ident(2), rule(dictorsetmaker_item), opt_rule(dictorsetmaker_tail))
++DEF_RULE_NC(dictorsetmaker, and_ident(2), rule(dictorsetmaker_any), opt_rule(dictorsetmaker_tail))
++DEF_RULE_NC(dictorsetmaker_any, or(3), rule(star_expr), rule(dict_dbl_star), rule(dictorsetmaker_item))
++DEF_RULE(dict_dbl_star, c(star_expr), and(2), tok(OP_DBL_STAR), rule(expr))
+ #if MICROPY_PY_BUILTINS_SET
+ DEF_RULE(dictorsetmaker_item, c(dictorsetmaker_item), and_ident(2), rule(test), opt_rule(generic_colon_test))
+ #else
+@@ -330,7 +332,7 @@ DEF_RULE(dictorsetmaker_item, c(dictorsetmaker_item), and(3), rule(test), tok(DE
+ #endif
+ DEF_RULE_NC(dictorsetmaker_tail, or(2), rule(comp_for), rule(dictorsetmaker_list))
+ DEF_RULE_NC(dictorsetmaker_list, and(2), tok(DEL_COMMA), opt_rule(dictorsetmaker_list2))
+-DEF_RULE_NC(dictorsetmaker_list2, list_with_end, rule(dictorsetmaker_item), tok(DEL_COMMA))
++DEF_RULE_NC(dictorsetmaker_list2, list_with_end, rule(dictorsetmaker_any), tok(DEL_COMMA))
+ 
+ // classdef: 'class' NAME ['(' [arglist] ')'] ':' suite
+ 
+diff --git a/py/map.c b/py/map.c
+index d40e3dc..7527455 100644
+--- a/py/map.c
++++ b/py/map.c
+@@ -257,6 +257,17 @@ mp_map_elem_t *MICROPY_WRAP_MP_MAP_LOOKUP(mp_map_lookup)(mp_map_t * map, mp_obj_
+         if (slot->key == MP_OBJ_NULL) {
+             // found NULL slot, so index is not in table
+             if (lookup_kind == MP_MAP_LOOKUP_ADD_IF_NOT_FOUND) {
++                // (Pyxel for the ESP32-S3) A quarter stays free: to see that
++                // something is not in a full table takes all of its slots.
++                if (map->alloc >= 8 && map->used + 1 > map->alloc - map->alloc / 4) {
++                    mp_map_rehash(map);
++                    start_pos = pos = hash % map->alloc;
++                    avail_slot = NULL;
++                    while (map->table[pos].key != MP_OBJ_NULL) {
++                        pos = (pos + 1) % map->alloc;
++                    }
++                    slot = &map->table[pos];
++                }
+                 map->used += 1;
+                 if (avail_slot == NULL) {
+                     avail_slot = slot;
+diff --git a/py/modmath.c b/py/modmath.c
+index 045c842..7ed0d73 100644
+--- a/py/modmath.c
++++ b/py/modmath.c
+@@ -386,7 +386,51 @@ static MP_DEFINE_CONST_FUN_OBJ_1(mp_math_factorial_obj, mp_math_factorial);
+ 
+ #endif
+ 
++// hypot(*coordinates)
++static mp_obj_t mp_math_hypot(size_t n_args, const mp_obj_t *args) {
++    mp_float_t sum = 0;
++    for (size_t i = 0; i < n_args; i++) {
++        mp_float_t x = mp_obj_get_float(args[i]);
++        sum += x * x;
++    }
++    return mp_obj_new_float(MICROPY_FLOAT_C_FUN(sqrt)(sum));
++}
++static MP_DEFINE_CONST_FUN_OBJ_VAR(mp_math_hypot_obj, 0, mp_math_hypot);
++
++// dist(p, q)
++static mp_obj_t mp_math_dist(mp_obj_t p, mp_obj_t q) {
++    size_t n, m;
++    mp_obj_t *a, *b;
++    mp_obj_get_array(p, &n, &a);
++    mp_obj_get_array(q, &m, &b);
++    if (n != m) {
++        mp_raise_ValueError(MP_ERROR_TEXT("both points must have the same number of dimensions"));
++    }
++    mp_float_t sum = 0;
++    for (size_t i = 0; i < n; i++) {
++        mp_float_t x = mp_obj_get_float(a[i]) - mp_obj_get_float(b[i]);
++        sum += x * x;
++    }
++    return mp_obj_new_float(MICROPY_FLOAT_C_FUN(sqrt)(sum));
++}
++static MP_DEFINE_CONST_FUN_OBJ_2(mp_math_dist_obj, mp_math_dist);
++
++// gcd(a, b)
++static mp_obj_t mp_math_gcd(mp_obj_t a_in, mp_obj_t b_in) {
++    mp_int_t a = mp_obj_get_int(a_in), b = mp_obj_get_int(b_in);
++    while (b) {
++        mp_int_t t = a % b;
++        a = b;
++        b = t;
++    }
++    return mp_obj_new_int(a < 0 ? -a : a);
++}
++static MP_DEFINE_CONST_FUN_OBJ_2(mp_math_gcd_obj, mp_math_gcd);
++
+ static const mp_rom_map_elem_t mp_module_math_globals_table[] = {
++    { MP_ROM_QSTR(MP_QSTR_hypot), MP_ROM_PTR(&mp_math_hypot_obj) },
++    { MP_ROM_QSTR(MP_QSTR_dist), MP_ROM_PTR(&mp_math_dist_obj) },
++    { MP_ROM_QSTR(MP_QSTR_gcd), MP_ROM_PTR(&mp_math_gcd_obj) },
+     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_math) },
+     { MP_ROM_QSTR(MP_QSTR_e), mp_const_float_e },
+     { MP_ROM_QSTR(MP_QSTR_pi), mp_const_float_pi },
+diff --git a/py/mpstate.h b/py/mpstate.h
+index 5fd701c..c96f761 100644
+--- a/py/mpstate.h
++++ b/py/mpstate.h
+@@ -120,6 +120,10 @@ typedef struct _mp_state_mem_area_t {
+     byte *gc_pool_end;
+ 
+     size_t gc_last_free_atb_index;
++    // The same for longer runs: before the byte gc_first_atb[n - 2] of the
++    // alloc table there is no run of n free blocks.
++    #define MICROPY_GC_RUN_KINDS (6)
++    size_t gc_first_atb[MICROPY_GC_RUN_KINDS];
+     size_t gc_last_used_block; // The block ID of the highest block allocated in the area
+ } mp_state_mem_area_t;
+ 
+diff --git a/py/objdict.c b/py/objdict.c
+index 1baeead..6128a57 100644
+--- a/py/objdict.c
++++ b/py/objdict.c
+@@ -392,12 +392,15 @@ static mp_obj_t dict_update(size_t n_args, const mp_obj_t *args, mp_map_t *kwarg
+     if (n_args == 2) {
+         // given a positional argument
+ 
+-        if (mp_obj_is_dict_or_ordereddict(args[1])) {
++        // (a dict may also be an object of a class made from it)
++        mp_obj_t other = mp_obj_is_dict_or_ordereddict(args[1]) ? args[1] : mp_obj_cast_to_native_base(args[1], MP_OBJ_FROM_PTR(&mp_type_dict));
++
++        if (other != MP_OBJ_NULL) {
+             // update from other dictionary (make sure other is not self)
+-            if (args[1] != args[0]) {
++            if (other != args[0]) {
+                 size_t cur = 0;
+                 mp_map_elem_t *elem = NULL;
+-                while ((elem = dict_iter_next((mp_obj_dict_t *)MP_OBJ_TO_PTR(args[1]), &cur)) != NULL) {
++                while ((elem = dict_iter_next((mp_obj_dict_t *)MP_OBJ_TO_PTR(other), &cur)) != NULL) {
+                     mp_map_lookup(&self->map, elem->key, MP_MAP_LOOKUP_ADD_IF_NOT_FOUND)->value = elem->value;
+                 }
+             }
+diff --git a/py/objfloat.c b/py/objfloat.c
+index b0ad70d..148e1ab 100644
+--- a/py/objfloat.c
++++ b/py/objfloat.c
+@@ -171,12 +171,23 @@ static mp_obj_t float_binary_op(mp_binary_op_t op, mp_obj_t lhs_in, mp_obj_t rhs
+     return mp_obj_float_binary_op(op, lhs_val, rhs_in);
+ }
+ 
++static mp_obj_t float_is_integer(mp_obj_t self) {
++    mp_float_t v = mp_obj_get_float(self);
++    return mp_obj_new_bool(isfinite(v) && MICROPY_FLOAT_C_FUN(floor)(v) == v);
++}
++static MP_DEFINE_CONST_FUN_OBJ_1(float_is_integer_obj, float_is_integer);
++static const mp_rom_map_elem_t float_locals_table[] = {
++    { MP_ROM_QSTR(MP_QSTR_is_integer), MP_ROM_PTR(&float_is_integer_obj) },
++};
++static MP_DEFINE_CONST_DICT(float_locals, float_locals_table);
++
+ MP_DEFINE_CONST_OBJ_TYPE(
+     mp_type_float, MP_QSTR_float, MP_TYPE_FLAG_EQ_NOT_REFLEXIVE | MP_TYPE_FLAG_EQ_CHECKS_OTHER_TYPE,
+     make_new, float_make_new,
+     print, float_print,
+     unary_op, float_unary_op,
+-    binary_op, float_binary_op
++    binary_op, float_binary_op,
++    locals_dict, &float_locals
+     );
+ 
+ #if MICROPY_OBJ_REPR != MICROPY_OBJ_REPR_C && MICROPY_OBJ_REPR != MICROPY_OBJ_REPR_D
+diff --git a/py/objlist.c b/py/objlist.c
+index 41c9205..6b08a10 100644
+--- a/py/objlist.c
++++ b/py/objlist.c
+@@ -183,7 +183,10 @@ static mp_obj_t list_subscr(mp_obj_t self_in, mp_obj_t index, mp_obj_t value) {
+         }
+         size_t value_len;
+         mp_obj_t *value_items;
+-        mp_obj_get_array(value, &value_len, &value_items);
++        if (!mp_obj_is_type(value, &mp_type_list) && !mp_obj_is_type(value, &mp_type_tuple)) {
++                value = mp_obj_list_make_new(&mp_type_list, 1, 0, &value); // any iterable
++            }
++            mp_obj_get_array(value, &value_len, &value_items);
+         mp_int_t len_adj = value_len - (slice.stop - slice.start);
+         if (len_adj > 0) {
+             if (self->len + len_adj > self->alloc) {
+diff --git a/py/objstr.c b/py/objstr.c
+index 6713c86..d1f7933 100644
+--- a/py/objstr.c
++++ b/py/objstr.c
+@@ -1125,6 +1125,73 @@ static mp_obj_t str_center(mp_obj_t str_in, mp_obj_t width_in) {
+     return mp_obj_new_str_type_from_vstr(mp_obj_get_type(str_in), &vstr);
+ }
+ MP_DEFINE_CONST_FUN_OBJ_2(str_center_obj, str_center);
++
++// More of CPython's methods. ljust, rjust (0, 1): (width, fill=" "); zfill (2):
++// (width), the zeros behind a sign
++static mp_obj_t str_pad(size_t n_args, const mp_obj_t *args, int how) {
++    GET_STR_DATA_LEN(args[0], str, len);
++    size_t chars = utf8_charlen(str, len);
++    mp_int_t width = mp_obj_get_int(args[1]);
++    const char *fill = how == 2 ? "0" : " ";
++    size_t fill_len = 1;
++    if (n_args > 2) {
++        fill = mp_obj_str_get_data(args[2], &fill_len);
++    }
++    if (width <= 0 || (size_t)width <= chars) {
++        return args[0];
++    }
++    size_t n = width - chars;
++    size_t before = how == 0 ? len : how == 2 && len && (str[0] == '-' || str[0] == '+') ? 1 : 0;
++    vstr_t vstr;
++    vstr_init(&vstr, len + n * fill_len + 1);
++    vstr_add_strn(&vstr, (const char *)str, before);
++    while (n--) {
++        vstr_add_strn(&vstr, fill, fill_len);
++    }
++    vstr_add_strn(&vstr, (const char *)str + before, len - before);
++    return mp_obj_new_str_type_from_vstr(mp_obj_get_type(args[0]), &vstr);
++}
++static mp_obj_t str_ljust(size_t n, const mp_obj_t *a) { return str_pad(n, a, 0); }
++static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(str_ljust_obj, 2, 3, str_ljust);
++static mp_obj_t str_rjust(size_t n, const mp_obj_t *a) { return str_pad(n, a, 1); }
++static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(str_rjust_obj, 2, 3, str_rjust);
++static mp_obj_t str_zfill(size_t n, const mp_obj_t *a) { return str_pad(n, a, 2); }
++static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(str_zfill_obj, 2, 2, str_zfill);
++
++// The case of each letter: capitalize (0), title (1), swapcase (2)
++static mp_obj_t str_recase(mp_obj_t self, int how) {
++    GET_STR_DATA_LEN(self, str, len);
++    vstr_t vstr;
++    vstr_init_len(&vstr, len);
++    bool first = true;
++    for (size_t i = 0; i < len; i++) {
++        unichar c = str[i];
++        bool up = how == 2 ? unichar_islower(c) : first;
++        vstr.buf[i] = up ? unichar_toupper(c) : unichar_tolower(c);
++        first = how == 1 && !unichar_isalpha(c);
++    }
++    return mp_obj_new_str_type_from_vstr(mp_obj_get_type(self), &vstr);
++}
++static mp_obj_t str_capitalize(mp_obj_t s) { return str_recase(s, 0); }
++static MP_DEFINE_CONST_FUN_OBJ_1(str_capitalize_obj, str_capitalize);
++static mp_obj_t str_title(mp_obj_t s) { return str_recase(s, 1); }
++static MP_DEFINE_CONST_FUN_OBJ_1(str_title_obj, str_title);
++static mp_obj_t str_swapcase(mp_obj_t s) { return str_recase(s, 2); }
++static MP_DEFINE_CONST_FUN_OBJ_1(str_swapcase_obj, str_swapcase);
++
++static mp_obj_t str_remove(mp_obj_t self, mp_obj_t part, bool end) {
++    GET_STR_DATA_LEN(self, str, len);
++    size_t n;
++    const char *p = mp_obj_str_get_data(part, &n);
++    if (n == 0 || n > len || memcmp(end ? str + len - n : str, p, n) != 0) {
++        return self;
++    }
++    return mp_obj_new_str_of_type(mp_obj_get_type(self), end ? str : str + n, len - n);
++}
++static mp_obj_t str_removeprefix(mp_obj_t s, mp_obj_t p) { return str_remove(s, p, false); }
++static MP_DEFINE_CONST_FUN_OBJ_2(str_removeprefix_obj, str_removeprefix);
++static mp_obj_t str_removesuffix(mp_obj_t s, mp_obj_t p) { return str_remove(s, p, true); }
++static MP_DEFINE_CONST_FUN_OBJ_2(str_removesuffix_obj, str_removesuffix);
+ #endif
+ 
+ // Takes an int arg, but only parses unsigned numbers, and only changes
+@@ -2123,6 +2190,10 @@ static mp_obj_t str_isalpha(mp_obj_t self_in) {
+ }
+ MP_DEFINE_CONST_FUN_OBJ_1(str_isalpha_obj, str_isalpha);
+ 
++static bool alnum(unichar c) { return unichar_isalpha(c) || unichar_isdigit(c); }
++static mp_obj_t str_isalnum(mp_obj_t self_in) { return str_uni_istype(alnum, self_in); }
++static MP_DEFINE_CONST_FUN_OBJ_1(str_isalnum_obj, str_isalnum);
++
+ static mp_obj_t str_isdigit(mp_obj_t self_in) {
+     return str_uni_istype(unichar_isdigit, self_in);
+ }
+@@ -2305,6 +2376,18 @@ static const mp_rom_map_elem_t array_bytearray_str_bytes_locals_table[] = {
+     { MP_ROM_QSTR(MP_QSTR_upper), MP_ROM_PTR(&str_upper_obj) },
+     { MP_ROM_QSTR(MP_QSTR_isspace), MP_ROM_PTR(&str_isspace_obj) },
+     { MP_ROM_QSTR(MP_QSTR_isalpha), MP_ROM_PTR(&str_isalpha_obj) },
++    { MP_ROM_QSTR(MP_QSTR_isalnum), MP_ROM_PTR(&str_isalnum_obj) },
++    { MP_ROM_QSTR(MP_QSTR_isdecimal), MP_ROM_PTR(&str_isdigit_obj) },
++    { MP_ROM_QSTR(MP_QSTR_isnumeric), MP_ROM_PTR(&str_isdigit_obj) },
++    { MP_ROM_QSTR(MP_QSTR_casefold), MP_ROM_PTR(&str_lower_obj) },
++    { MP_ROM_QSTR(MP_QSTR_ljust), MP_ROM_PTR(&str_ljust_obj) },
++    { MP_ROM_QSTR(MP_QSTR_rjust), MP_ROM_PTR(&str_rjust_obj) },
++    { MP_ROM_QSTR(MP_QSTR_zfill), MP_ROM_PTR(&str_zfill_obj) },
++    { MP_ROM_QSTR(MP_QSTR_capitalize), MP_ROM_PTR(&str_capitalize_obj) },
++    { MP_ROM_QSTR(MP_QSTR_title), MP_ROM_PTR(&str_title_obj) },
++    { MP_ROM_QSTR(MP_QSTR_swapcase), MP_ROM_PTR(&str_swapcase_obj) },
++    { MP_ROM_QSTR(MP_QSTR_removeprefix), MP_ROM_PTR(&str_removeprefix_obj) },
++    { MP_ROM_QSTR(MP_QSTR_removesuffix), MP_ROM_PTR(&str_removesuffix_obj) },
+     { MP_ROM_QSTR(MP_QSTR_isdigit), MP_ROM_PTR(&str_isdigit_obj) },
+     { MP_ROM_QSTR(MP_QSTR_isupper), MP_ROM_PTR(&str_isupper_obj) },
+     { MP_ROM_QSTR(MP_QSTR_islower), MP_ROM_PTR(&str_islower_obj) },
+diff --git a/py/objstringio.c b/py/objstringio.c
+index a4dc8cf..9f70c0a 100644
+--- a/py/objstringio.c
++++ b/py/objstringio.c
+@@ -114,6 +114,7 @@ static mp_uint_t stringio_ioctl(mp_obj_t o_in, mp_uint_t request, uintptr_t arg,
+     mp_obj_stringio_t *o = MP_OBJ_TO_PTR(o_in);
+     switch (request) {
+         case MP_STREAM_SEEK: {
++            check_stringio_is_open(o);
+             struct mp_stream_seek_t *s = (struct mp_stream_seek_t *)arg;
+             mp_uint_t ref = 0;
+             switch (s->whence) {
+diff --git a/py/objtuple.c b/py/objtuple.c
+index c0ba1fd..cd89ece 100644
+--- a/py/objtuple.c
++++ b/py/objtuple.c
+@@ -136,8 +136,12 @@ mp_obj_t mp_obj_tuple_unary_op(mp_unary_op_t op, mp_obj_t self_in) {
+             // start hash with pointer to empty tuple, to make it fairly unique
+             mp_int_t hash = (mp_int_t)mp_const_empty_tuple;
+             for (size_t i = 0; i < self->len; i++) {
+-                hash += MP_OBJ_SMALL_INT_VALUE(mp_unary_op(MP_UNARY_OP_HASH, self->items[i]));
++                // (Pyxel for the ESP32-S3) Not just a sum: (1, 2) and (2, 1), or
++                // points that mirror each other, would all get the same hash.
++                hash ^= MP_OBJ_SMALL_INT_VALUE(mp_unary_op(MP_UNARY_OP_HASH, self->items[i]));
++                hash = (mp_int_t)((mp_uint_t)hash * 16777619u);
+             }
++            hash ^= (mp_int_t)((mp_uint_t)hash >> 15);
+             return MP_OBJ_NEW_SMALL_INT(hash);
+         }
+         case MP_UNARY_OP_LEN:
+diff --git a/py/objtype.c b/py/objtype.c
+index 9576124..7e8f4d9 100644
+--- a/py/objtype.c
++++ b/py/objtype.c
+@@ -1156,6 +1156,34 @@ static void type_attr(mp_obj_t self_in, qstr attr, mp_obj_t *dest) {
+     }
+ }
+ 
++// cls.name([arg]) for a class made in Python: a plain function gets the class
++// as its first argument. Returns MP_OBJ_NULL if there is no such method.
++static mp_obj_t class_call(mp_obj_t cls, qstr name, mp_obj_t arg) {
++    if (!mp_obj_is_instance_type((const mp_obj_type_t *)MP_OBJ_TO_PTR(cls))) {
++        return MP_OBJ_NULL;
++    }
++    mp_obj_t m[3] = { MP_OBJ_NULL, MP_OBJ_NULL, arg };
++    type_attr(cls, name, m);
++    if (m[0] == MP_OBJ_NULL || m[0] == MP_OBJ_SENTINEL) {
++        return MP_OBJ_NULL;
++    }
++    if (m[1] == MP_OBJ_NULL) {
++        m[1] = cls;
++    }
++    return mp_call_function_n_kw(m[0], arg == MP_OBJ_NULL ? 1 : 2, 0, m + 1);
++}
++
++// for x in cls: what cls.__class_iter__() returns (see enum.py)
++static mp_obj_t type_getiter(mp_obj_t self, mp_obj_iter_buf_t *buf) {
++    mp_obj_t all = class_call(self, MP_QSTR___class_iter__, MP_OBJ_NULL);
++    return all == MP_OBJ_NULL ? MP_OBJ_NULL : mp_getiter(all, buf);
++}
++
++// cls[x]: __class_getitem__ (PEP 560)
++static mp_obj_t type_subscr(mp_obj_t self, mp_obj_t index, mp_obj_t value) {
++    return value == MP_OBJ_SENTINEL ? class_call(self, MP_QSTR___class_getitem__, index) : MP_OBJ_NULL;
++}
++
+ MP_DEFINE_CONST_OBJ_TYPE(
+     mp_type_type,
+     MP_QSTR_type,
+@@ -1163,7 +1191,9 @@ MP_DEFINE_CONST_OBJ_TYPE(
+     make_new, type_make_new,
+     print, type_print,
+     call, type_call,
+-    attr, type_attr
++    attr, type_attr,
++    subscr, type_subscr,
++    iter, type_getiter
+     );
+ 
+ static mp_obj_t mp_obj_new_type(qstr name, mp_obj_t bases_tuple, mp_obj_t locals_dict) {
+@@ -1306,6 +1336,11 @@ static mp_obj_t mp_obj_new_type(qstr name, mp_obj_t bases_tuple, mp_obj_t locals
+     setname_consume_call_all(&setname_list, MP_OBJ_FROM_PTR(o));
+     #endif
+ 
++    // __init_subclass__ of a base (PEP 487, without keyword arguments)
++    if (!mp_map_lookup(&locals_ptr->map, MP_OBJ_NEW_QSTR(MP_QSTR___init_subclass__), MP_MAP_LOOKUP)) {
++        class_call(MP_OBJ_FROM_PTR(o), MP_QSTR___init_subclass__, MP_OBJ_NULL);
++    }
++
+     return MP_OBJ_FROM_PTR(o);
+ }
+ 
+diff --git a/py/stream.c b/py/stream.c
+index 4d71964..0117597 100644
+--- a/py/stream.c
++++ b/py/stream.c
+@@ -322,9 +322,24 @@ static mp_obj_t stream_readall(mp_obj_t self_in) {
+ 
+     mp_uint_t total_size = 0;
+     vstr_t vstr;
+-    vstr_init(&vstr, DEFAULT_BUFFER_SIZE);
++    // If the stream tells its size, get the memory at once.
++    mp_uint_t first = DEFAULT_BUFFER_SIZE;
++    if (stream_p->ioctl != NULL) {
++        struct mp_stream_seek_t here = { .offset = 0, .whence = MP_SEEK_CUR };
++        struct mp_stream_seek_t end = { .offset = 0, .whence = MP_SEEK_END };
++        int err;
++        if (stream_p->ioctl(self_in, MP_STREAM_SEEK, (uintptr_t)&here, &err) != MP_STREAM_ERROR
++            && stream_p->ioctl(self_in, MP_STREAM_SEEK, (uintptr_t)&end, &err) != MP_STREAM_ERROR) {
++            struct mp_stream_seek_t back = { .offset = here.offset, .whence = MP_SEEK_SET };
++            stream_p->ioctl(self_in, MP_STREAM_SEEK, (uintptr_t)&back, &err);
++            if (end.offset > here.offset) {
++                first = end.offset - here.offset + 1; // one more, to see the end
++            }
++        }
++    }
++    vstr_init(&vstr, first);
+     char *p = vstr.buf;
+-    mp_uint_t current_read = DEFAULT_BUFFER_SIZE;
++    mp_uint_t current_read = first;
+     while (true) {
+         int error;
+         mp_uint_t out_sz = stream_p->read(self_in, p, current_read, &error);

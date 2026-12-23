@@ -1,0 +1,55 @@
+[package]
+name = "pyxel-esp32s3"
+description = "Pyxel (pyxel-core) on an ESP32-S3 (N16R8) with an ILI9341 display"
+version = "0.3.5"
+edition = "2021"
+license = "MIT"
+authors = ["haruka_apps"]
+
+[[bin]]
+name = "pyxel-esp32s3"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+esp-hal = { version = "~1.2.2", features = ["esp32s3", "log-04", "unstable"] }
+esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32s3", "log-04"] }
+esp-storage = { version = "0.10.0", features = ["esp32s3"] }
+esp-alloc = { version = "0.11.0", default-features = false, features = ["esp32s3", "global-allocator"] }
+# Logs go to the native USB port (USB-Serial-JTAG). Using `jtag-serial`
+# instead of `auto` avoids an esp-println 0.18.0 bug on ESP32-S3 where `auto`
+# reads the EP1 data FIFO (0x60038000) instead of USB_DEVICE_INT_RAW (0x60038008).
+# The panic handler is in main.rs.
+esp-println = { version = "0.18.0", default-features = false, features = ["esp32s3", "jtag-serial", "critical-section"] }
+log = "0.4.27"
+critical-section = "1.2.0"
+embassy-usb-driver = "0.2.2"
+
+enumset = "1"
+flashfs = { path = "../crates/flashfs" }
+usbdrive = { path = "../crates/usbdrive" }
+
+[features]
+# The program is not copied to the PSRAM (slower)
+flash-only = []
+# For the machine that QEMU imitates: no BOOT button, and src/robot.rs presses
+# the buttons. (QEMU has no USB: embassy-usb-synopsys-otg must be replaced by a
+# stand-in, which is not part of this repository.)
+qemu = []
+
+[build-dependencies]
+cc = "1"
+
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+codegen-units = 1
+debug = 2
+lto = "fat"
+opt-level = 3
+
+[patch.crates-io]
+# Fix split global_asm! in Reset (rustc does not guarantee ordering of separate items).
+xtensa-lx-rt = { path = "patches/xtensa-lx-rt" }

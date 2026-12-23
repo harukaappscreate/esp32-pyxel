@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<!--
+  Controller page for Pyxel on the ESP32-S3.
+  Copyright (c) 2026 haruka_apps. MIT License.
+
+  Sends the pressed buttons to the board over its USB serial port (Web
+  Serial): of the pad on this page (vpad-pyxel-dpad.js from
+  https://github.com/harukaappscreate/web-game-vpad, unchanged), of gamepads,
+  the keyboard and the mouse. Chrome / Edge on a computer. Packets: RS "P"
+  hhhh, bit n = button n of the W3C standard gamepad; RS "K" the keys; RS "M"
+  the mouse (see firmware/src/pad.rs). No network access.
+-->
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pyxel ESP32-S3 コントローラー</title>
+<style>
+  :root {
+    --case: #2b335f; --panel: #1d2345; --line: #395c98; --ink: #eeeeee; --dim: #a9c1ff;
+    --lamp: #e9c35b; --ready: #70c6a9; --screen: #0c0f22;
+    font-family: -apple-system, "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", sans-serif; color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--case); color: var(--ink); line-height: 1.7; }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 20px 250px; }
+  h1 { font-size: 22px; margin: 0; } h2 { font-size: 16px; margin: 0; } p { margin: 0; }
+  .top, .head { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; margin-bottom: 16px; }
+  .head { justify-content: space-between; margin-bottom: 10px; }
+  .state { display: flex; align-items: center; gap: 8px; color: var(--dim); margin-right: auto; }
+  .lamp { width: 10px; height: 10px; border-radius: 50%; background: #5d6a9a; flex: none; }
+  .on .lamp { background: var(--ready); } .on { color: var(--ink); }
+  button { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 7px 14px; min-height: 40px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--dim); } button:disabled { opacity: .45; cursor: default; }
+  button:focus-visible { outline: 2px solid var(--lamp); outline-offset: 2px; }
+  button.main { background: var(--lamp); border-color: var(--lamp); color: #2b335f; font-weight: 700; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 18px; margin-bottom: 16px; }
+  section button { background: var(--case); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .note { color: var(--dim); font-size: 14px; margin-top: 10px; overflow-wrap: anywhere; }
+  .field { position: relative; width: min(100%, 420px); aspect-ratio: 4 / 3; margin: 12px auto 0; background: var(--screen); border: 1px solid var(--line); border-radius: 6px; cursor: crosshair; touch-action: none; user-select: none; display: grid; place-items: center; color: var(--line); font-size: 14px; }
+  .field.used { border-color: var(--ready); }
+  pre { margin: 0; background: var(--screen); border-radius: 6px; padding: 12px; height: 220px; overflow: auto; font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <div class="top">
+    <h1>Pyxel ESP32-S3 コントローラー</h1>
+    <div class="state" id="state" role="status"><span class="lamp"></span><span id="stateText">基板とつながっていません</span></div>
+    <button class="main" id="connect">基板とつなぐ</button>
+  </div>
+  <section id="help" hidden>
+    <h2>一覧に「Pyxel ESP32-S3」が出ないとき</h2>
+    <p>基板の RST ボタンを 1 回押し、液晶にゲームの画面が出てから 5 秒待って、もう一度「基板とつなぐ」を押してください。それでも出ないときは、基板の USB がまだ動いていません。</p>
+  </section>
+  <section id="unsupported" hidden><p>このブラウザーでは基板とつなげません。パソコンの Google Chrome か Microsoft Edge で開いてください。</p></section>
+  <section>
+    <div class="head"><h2>操作</h2><span class="note" id="now" role="status"></span></div>
+    <p>ゲームの一覧では、上下で選んで A で始めます。遊んでいる途中で一覧に戻るには、下の「ゲームの一覧に戻る」を押します。</p>
+    <p>CUBE DASH は、左右でレーンを移動、A でジャンプ、上下で音の大きさを変えます。</p>
+    <p class="note">画面の下のパッドのほか、ゲームパッドとキーボードでも遊べます。キーボードは、押したキーがそのままゲームに届きます（矢印は十字、Z・X・C・V は A・B・X・Y も兼ねます）。一覧に戻るのは、ゲームパッドでは BACK（PS5 では CREATE）の長押し、キーボードでは Esc です。<span id="name"></span></p>
+  </section>
+  <section>
+    <h2>マウス</h2>
+    <p>マウスを使うゲームでは、この枠の中でマウスを動かします。枠の右上が、ゲームの画面の右上です。</p>
+    <div class="field" id="field" aria-label="マウスの枠">ここでマウスを動かす</div>
+  </section>
+  <section>
+    <h2>本体の操作</h2>
+    <div class="row" id="commands"></div>
+  </section>
+  <section>
+    <div class="head"><h2>基板からの記録</h2><button id="copy">コピー</button></div>
+    <pre id="log" tabindex="0" aria-label="基板からの記録"></pre>
+    <p class="note">遊んでいる間は、このページを見える所に置いておいてください。ほかのタブで隠れると、パッドを読めなくなります。</p>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const NAMES = { 12: "上", 13: "下", 14: "左", 15: "右", 0: "A", 1: "B", 2: "X", 3: "Y", 8: "BACK", 9: "START" };
+const [A, B, X, Y, START, UP, DOWN, LEFT, RIGHT] = [0, 1, 2, 3, 9, 12, 13, 14, 15].map((n) => 1 << n);
+// Only the port that the game opens. The board has another one while it waits
+// for new firmware ("USB JTAG/serial debug unit"): no buttons arrive there.
+const GAME = { usbVendorId: 0x303A, usbProductId: 0x4002 };
+const isGame = (p) => p.getInfo().usbVendorId === GAME.usbVendorId && p.getInfo().usbProductId === GAME.usbProductId;
+let port = null, writer = null, reader = null, wanted = false, busy = false, out = "";
+const encoder = new TextEncoder();
+
+function setState(on, text) {
+  $("state").classList.toggle("on", on);
+  $("stateText").textContent = text;
+  $("connect").textContent = on ? "切り離す" : "基板とつなぐ";
+  document.querySelectorAll("#commands button").forEach((b) => { b.disabled = !on; });
+}
+async function send(s) {
+  if (!writer) return;
+  out += s;
+  if (busy) return;
+  busy = true;
+  try { while (out && writer) { const t = out; out = ""; await writer.write(encoder.encode(t)); } } catch { /* readLoop reports it */ }
+  busy = false;
+}
+let text = "";
+function log(s) {
+  text = (text + s.replace(/\r/g, "")).slice(-60000);
+  const el = $("log"), end = el.scrollTop + el.clientHeight >= el.scrollHeight - 20;
+  el.textContent = text;
+  if (end) el.scrollTop = el.scrollHeight;
+}
+async function open(p) {
+  await p.open({ baudRate: 115200, bufferSize: 16384 });
+  port = p;
+  writer = p.writable.getWriter();
+  setState(true, "基板とつながっています");
+  $("help").hidden = true;
+  send("\x1dl");                            // the log from the start
+  readLoop(p);
+}
+async function readLoop(p) {
+  const dec = new TextDecoder();
+  try {
+    reader = p.readable.getReader();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      log(dec.decode(value, { stream: true }));
+    }
+  } catch { /* unplugged */ }
+  try { reader.releaseLock(); } catch { /* gone */ }
+  try { writer.releaseLock(); } catch { /* gone */ }
+  writer = null; port = null; busy = false; out = "";
+  try { await p.close(); } catch { /* gone */ }
+  setState(false, wanted ? "基板を待っています" : "基板とつながっていません");
+}
+$("connect").addEventListener("click", async () => {
+  $("connect").blur();                      // or the space bar would press it again
+  if (port) { wanted = false; try { await reader.cancel(); } catch { /* gone */ } return; }
+  try {
+    const p = await navigator.serial.requestPort({ filters: [GAME] });
+    wanted = true;
+    await open(p);
+  } catch (e) {
+    if (e.name === "NotFoundError") $("help").hidden = false;
+    else setState(false, "つなげませんでした。ほかのアプリやタブが使っていないか、確かめてください");
+  }
+});
+// After a restart of the board the same port comes back.
+setInterval(async () => {
+  if (!wanted || port || !navigator.serial) return;
+  for (const p of (await navigator.serial.getPorts()).filter(isGame)) { try { await open(p); return; } catch { /* not yet */ } }
+}, 1000);
+[["ゲームの一覧に戻る", "h"], ["画面の切り替え", "v"], ["色の調子", "c"], ["起動の記録を出す", "l"], ["書き込みモードにする", "b", "ファームウェアを書き込むためのモードにします。ゲームは止まります。よいですか？"]].forEach(([t, c, ask]) => {
+  const b = document.createElement("button");
+  b.textContent = t; b.disabled = true;
+  b.addEventListener("click", () => { b.blur(); if (ask && !confirm(ask)) return; if (c === "b") wanted = false; send("\x1d" + c); });
+  $("commands").append(b);
+});
+$("copy").addEventListener("click", async () => {
+  $("copy").blur();
+  try { await navigator.clipboard.writeText(text); $("copy").textContent = "コピーしました"; } catch { $("copy").textContent = "コピーできません"; }
+  setTimeout(() => { $("copy").textContent = "コピー"; }, 1500);
+});
+
+// Keys as the board wants them: ASCII, or 0x800 + the number in the USB tables.
+const CODES = {
+  Space: 0x20, Enter: 0x0D, Backspace: 0x08, Delete: 0x7F, Minus: 0x2D, Equal: 0x3D, BracketLeft: 0x5B, BracketRight: 0x5D,
+  Backslash: 0x5C, Semicolon: 0x3B, Quote: 0x27, Backquote: 0x60, Comma: 0x2C, Period: 0x2E, Slash: 0x2F,
+  ArrowRight: 0x84F, ArrowLeft: 0x850, ArrowDown: 0x851, ArrowUp: 0x852, Home: 0x84A, PageUp: 0x84B, End: 0x84D, PageDown: 0x84E,
+  ShiftLeft: 0x8E1, ShiftRight: 0x8E5,
+};
+for (const c of "abcdefghijklmnopqrstuvwxyz") CODES["Key" + c.toUpperCase()] = c.charCodeAt(0);
+for (const c of "0123456789") CODES["Digit" + c] = c.charCodeAt(0);
+const SHOWN = { ArrowUp: UP, ArrowDown: DOWN, ArrowLeft: LEFT, ArrowRight: RIGHT, Space: A, Enter: START, KeyZ: A, KeyX: B, KeyC: X, KeyV: Y };
+const held = new Set();
+addEventListener("keydown", (e) => {
+  if (!writer || e.metaKey || e.ctrlKey || e.altKey || e.target === $("log")) return;
+  if (e.code === "Escape") { e.preventDefault(); if (!e.repeat) send("\x1dh"); return; }
+  if (!CODES[e.code]) return;
+  e.preventDefault(); held.add(e.code); tick();
+});
+addEventListener("keyup", (e) => { if (held.delete(e.code)) tick(); });
+addEventListener("blur", () => { held.clear(); mouse.buttons = 0; });
+
+// The frame stands for the screen of the game: 0 to FFF from edge to edge.
+const mouse = { on: false, buttons: 0, x: 0, y: 0 };
+function point(e) {
+  const f = $("field").getBoundingClientRect(), at = (v, from, size) => Math.max(0, Math.min(4095, Math.floor((v - from) / size * 4096)));
+  mouse.x = at(e.clientX, f.left, f.width); mouse.y = at(e.clientY, f.top, f.height);
+  mouse.buttons = e.buttons & 7; mouse.on = true;
+  $("field").classList.add("used"); $("field").textContent = "";
+  tick();
+}
+$("field").addEventListener("pointerdown", (e) => { e.preventDefault(); $("field").setPointerCapture(e.pointerId); point(e); });
+for (const t of ["pointermove", "pointerup"]) $("field").addEventListener(t, point);
+$("field").addEventListener("pointercancel", () => { mouse.buttons = 0; tick(); });
+$("field").addEventListener("contextmenu", (e) => e.preventDefault());
+
+function readPad(g) {
+  let v = 0;
+  if (g.mapping === "standard") for (const n of Object.keys(NAMES)) if (g.buttons[n] && g.buttons[n].pressed) v |= 1 << n;
+  if (g.mapping !== "standard") for (const n of [0, 1, 2, 3]) if (g.buttons[n] && g.buttons[n].pressed) v |= 1 << n;
+  const x = g.axes[0] || 0, y = g.axes[1] || 0;
+  return v | (x < -0.5 && LEFT) | (x > 0.5 && RIGHT) | (y < -0.5 && UP) | (y > 0.5 && DOWN);
+}
+let sent = "", sentAt = 0, shown = -1, names = "";
+const hex = (v, n) => v.toString(16).toUpperCase().padStart(n, "0");
+function tick() {
+  // The pad on this page is one of these, too.
+  const pads = [...navigator.getGamepads()].filter((g) => g && g.connected);
+  let v = 0;
+  for (const g of pads) v |= readPad(g);
+  const real = pads.filter((g) => !g.id.startsWith("Web Game Virtual Pad")).map((g) => g.id).join("、");
+  if (real !== names) { names = real; $("name").textContent = real && "つながっているゲームパッド: " + real; }
+  const now = performance.now();
+  const some = [...held].slice(-6);
+  const packet = "\x1eP" + hex(v, 4) + "\x1eK" + some.length + some.map((k) => hex(CODES[k], 3)).join("")
+    + (mouse.on ? "\x1eM" + mouse.buttons + hex(mouse.x, 3) + hex(mouse.y, 3) : "");
+  if (writer && (packet !== sent || now - sentAt >= 100)) { send(packet); sent = packet; sentAt = now; }
+  for (const k of held) v |= SHOWN[k] || 0;
+  if (v !== shown) {
+    shown = v;
+    $("now").textContent = Object.keys(NAMES).filter((n) => v & 1 << n).map((n) => NAMES[n]).join(" ＋ ");
+  }
+}
+setInterval(tick, 8);
+if (!navigator.serial) { $("unsupported").hidden = false; $("connect").disabled = true; }
+window.VPAD_PYXEL_CONFIG = { alwaysShow: true };
+</script>
+<script src="vpad-pyxel-dpad.js"></script>
+</body>
+</html>

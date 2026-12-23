@@ -1,0 +1,11 @@
+--- a/library/std/src/sys/fs/unix.rs
++++ b/library/std/src/sys/fs/unix.rs
+@@ -1893,7 +1893,7 @@
+         },
+         _ => {
+             cvt_r(|| unsafe {
+-                libc::fchmodat(libc::AT_FDCWD, p.as_ptr(), perm.mode, 0)
++                libc::fchmodat(-2, p.as_ptr(), perm.mode, 0)
+             })
+             .map(|_| ())
+         }

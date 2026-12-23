@@ -1,0 +1,47 @@
+[package]
+name = "pyxel_tab5"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+pyxel = { package = "pyxel-core", path = "../engine/pyxel-core", features = ["platform_esp", "small_depth", "small_memory"] }
+flate2 = "1"
+
+[profile.release]
+# Speed over size: the 3D rasterizer is the hot path (flash has room).
+opt-level = 3
+codegen-units = 1
+lto = "fat"
+panic = "abort"
+debug = false
+
+# What reads files and is not hot: small. (The ESP32-S3 has 3 MB for everything.)
+[profile.release.package."*"]
+opt-level = "s"
+[profile.release.package.pyxel-core]
+opt-level = 3
+[profile.release.package.blip_buf]
+opt-level = 3
+[profile.release.package.zlib-rs]
+opt-level = 2
+[profile.release.package.fdeflate]
+opt-level = 2
+[profile.release.package.symphonia-codec-vorbis]
+opt-level = 3
+[profile.release.package.symphonia-core]
+opt-level = 3
+
+[profile.dev]
+opt-level = "s"
+panic = "abort"
+
+[workspace]
+
+[patch.crates-io]
+image = { path = "../vendor/image" }
+fontdue = { path = "../vendor/fontdue" }
